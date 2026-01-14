@@ -9,6 +9,14 @@ from sql_guard import guarded_select
 from llm_logic import LlmOrchestrator
 from schema_context import get_schema_context
 
+# -------- RAG Imports --------
+import weaviate
+import ollama
+from pypdf import PdfReader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+
 chat_bp = Blueprint("chat", __name__)
 CORS(chat_bp)
 
@@ -29,6 +37,102 @@ log.propagate = True
 
 load_dotenv()
 MODEL = os.getenv("MODEL")
+
+# -------- RAG Config --------
+WEAVIATE_URL = "http://localhost:8080"
+PDF_PATH = "./files/bank_financials.pdf"
+EMBED_MODEL = "nomic-embed-text"
+CLASS_NAME = "PDFDocument"
+
+# Global Weaviate client
+weaviate_client = None
+pdf_ingested = False
+
+def init_weaviate():
+    """Initialize Weaviate client and ingest PDF if needed."""
+    global weaviate_client, pdf_ingested
+    try:
+        weaviate_client = weaviate.Client(WEAVIATE_URL)
+        log.info("✅ Weaviate client connected")
+        
+        # Check if PDF already ingested
+        result = weaviate_client.data_object.get_list(class_name=CLASS_NAME, limit=1)
+        if result and len(result.get("objects", [])) > 0:
+            log.info("✅ PDF already ingested into Weaviate")
+            pdf_ingested = True
+            return
+        
+        # Load and ingest PDF
+        if not os.path.exists(PDF_PATH):
+            log.warning(f"⚠️ PDF not found at {PDF_PATH}")
+            return
+        
+        log.info("📄 Loading PDF and chunking...")
+        reader = PdfReader(PDF_PATH)
+        full_text = ""
+        for page in reader.pages:
+            full_text += page.extract_text() or ""
+        
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=500,
+            chunk_overlap=100
+        )
+        chunks = text_splitter.split_text(full_text)
+        
+        log.info(f"📤 Ingesting {len(chunks)} chunks into Weaviate...")
+        for i, chunk in enumerate(chunks):
+            vector = ollama.embeddings(
+                model=EMBED_MODEL,
+                prompt=chunk
+            )["embedding"]
+            
+            weaviate_client.data_object.create(
+                data_object={
+                    "text": chunk,
+                    "source": PDF_PATH
+                },
+                vector=vector,
+                class_name=CLASS_NAME
+            )
+            if (i + 1) % 10 == 0:
+                log.info(f"  Ingested {i + 1}/{len(chunks)} chunks...")
+        
+        pdf_ingested = True
+        log.info("✅ PDF successfully embedded and ingested into Weaviate")
+    
+    except Exception as e:
+        log.error(f"❌ Weaviate initialization failed: {e}")
+        weaviate_client = None
+        pdf_ingested = False
+
+
+def search_pdf_semantic(query: str, top_k: int = 3) -> list:
+    """Search Weaviate for relevant PDF chunks using semantic search."""
+    if not weaviate_client or not pdf_ingested:
+        return []
+    
+    try:
+        # Embed the query
+        query_vector = ollama.embeddings(
+            model=EMBED_MODEL,
+            prompt=query
+        )["embedding"]
+        
+        # Search in Weaviate
+        result = weaviate_client.query.get(CLASS_NAME, ["text", "source"]) \
+            .with_near_vector({"vector": query_vector}) \
+            .with_limit(top_k) \
+            .do()
+        
+        chunks = []
+        if result.get("data", {}).get("Get", {}).get(CLASS_NAME):
+            for obj in result["data"]["Get"][CLASS_NAME]:
+                chunks.append(obj.get("text", ""))
+        
+        return chunks
+    except Exception as e:
+        log.warning(f"⚠️ PDF semantic search failed: {e}")
+        return []
 
 
 # ---------- Utility DB ops ----------
@@ -74,6 +178,45 @@ def stream_chat():
         return f"data: {json.dumps({'token': data, 'session_id': sid})}\n\n"
 
     def generate():
+        yield sse("💭 Checking for PDF context...")
+        
+        # Try semantic search on PDF first
+        pdf_chunks = search_pdf_semantic(msg, top_k=3)
+        
+        if pdf_chunks:
+            yield sse("📄 Found relevant PDF content, generating answer...")
+            try:
+                llm = ChatOpenAI(model=MODEL, temperature=0.3)
+                
+                context_text = "\n\n".join([f"[PDF Chunk]\n{chunk}" for chunk in pdf_chunks])
+                
+                prompt = ChatPromptTemplate.from_template("""
+You are a helpful banking analyst. Based on the following PDF context from bank financials, answer the user's question.
+
+PDF Context:
+{context}
+
+User Question: {question}
+
+Provide a clear, concise answer based on the PDF content. If the information is not in the PDF, say so.
+                """)
+                
+                chain = prompt | llm
+                response = chain.invoke({
+                    "context": context_text,
+                    "question": msg
+                })
+                
+                answer = response.content if hasattr(response, 'content') else str(response)
+                yield sse(f"{answer}")
+                save_message(sid, "assistant", answer)
+                yield "data: [DONE]\n\n"
+                return
+                
+            except Exception as e:
+                log.warning(f"PDF answer generation failed: {e}, falling back to SQL...")
+                yield sse(f"⚠️ {e}\n💭 Falling back to SQL mode...")
+        
         yield sse("💭 Generating SQL...")
         try:
             ctx = get_schema_context()
@@ -168,3 +311,10 @@ def validator_explain_and_dryrun(sql: str):
     rows, final_sql, err = guarded_select(sql, [], conn, max_repair_loops=1, planner_callback=None)
     conn.close()
     return (err is None, err, final_sql or sql)
+
+
+# -------- Initialize Weaviate on module load --------
+try:
+    init_weaviate()
+except Exception as e:
+    log.error(f"Failed to initialize Weaviate: {e}")
